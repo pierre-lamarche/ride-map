@@ -1,7 +1,7 @@
 const BASE_URL = 'https://minio.lab.sspcloud.fr/pierrelamarche/strava';
-const METADATA_URL = `${BASE_URL}/metadonnees.parquet`;
-
-const SHOW_ROUTES = true;
+const METADATA_URL = `${BASE_URL}/metadata.json.gz`;
+const TRACES_URL = `${BASE_URL}/traces`;
+const FETCH_CONCURRENCY = 6;
 
 const map = L.map('map').setView([48.8566, 2.3522], 6);
 
@@ -21,7 +21,6 @@ const legendBarEl = document.getElementById('legend-bar');
 const legendFromEl = document.getElementById('legend-from');
 const legendToEl = document.getElementById('legend-to');
 
-let db = null;
 let allRows = [];
 let busy = false;
 const lineCache = new Map();
@@ -68,15 +67,22 @@ function setStatus(text) {
   statusEl.textContent = text;
 }
 
+async function fetchGzJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} sur ${url}`);
+  const stream = res.body.pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).json();
+}
+
 function formatDistance(meters) {
   const m = Number(meters);
-  if (!isFinite(m) || m === 0) return '';
+  if (!Number.isFinite(m) || m === 0) return '';
   return m >= 1000 ? `${(m / 1000).toFixed(0)} km` : `${m.toFixed(0)} m`;
 }
 
-function formatDuration(micros) {
-  const s = Math.round(Number(micros) / 1e6);
-  if (!isFinite(s) || s < 0) return '';
+function formatDuration(seconds) {
+  const s = Math.round(Number(seconds));
+  if (!Number.isFinite(s) || s < 0) return '';
   const h = Math.floor(s / 3600);
   const mn = Math.floor((s % 3600) / 60);
   const ss = s % 60;
@@ -107,32 +113,52 @@ function updateLegend() {
   legendToEl.textContent = fmtDay(to);
 }
 
+function createEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function buildListItem(row) {
+  const li = document.createElement('li');
+  li.dataset.id = row.id;
+
+  const head = createEl('div', 'row');
+  head.append(createEl('span', 'nom', row.nom));
+  head.append(createEl('span', 'badge', formatDistance(row.distance_m)));
+
+  const meta = createEl('div', 'meta');
+  meta.append(createEl('span', 'badge', row.type));
+  meta.append(createEl('span', '', formatDuration(row.duree_s)));
+
+  li.append(head, createEl('div', 'date', row.date), meta);
+  li.addEventListener('click', () => onItemClicked(row));
+  return li;
+}
+
+function setItemActive(id, color) {
+  const li = listEl.querySelector(`li[data-id="${CSS.escape(id)}"]`);
+  if (!li) return;
+  if (color) {
+    li.classList.add('active');
+    li.style.borderLeftColor = color;
+  } else {
+    li.classList.remove('active');
+    li.style.borderLeftColor = '';
+  }
+}
+
 function renderList() {
   const rows = filteredRows();
-  listEl.innerHTML = '';
+  listEl.replaceChildren();
   for (const row of rows) {
-    const li = document.createElement('li');
-    li.dataset.id = row.id;
-
-    const dist = formatDistance(row.distance_m);
-    const dur = formatDuration(row.duree);
-    li.innerHTML = `
-      <div class="row">
-        <span class="nom"></span>
-        <span class="badge">${dist}</span>
-      </div>
-      <div class="date">${row.date}</div>
-      <div class="meta"><span class="badge">${row.type}</span><span>${dur}</span></div>
-    `;
-    li.querySelector('.nom').textContent = row.nom;
-
+    const li = buildListItem(row);
     const entry = activeLines.get(row.id);
     if (entry) {
       li.classList.add('active');
       li.style.borderLeftColor = entry.color;
     }
-
-    li.addEventListener('click', () => onItemClicked(row));
     listEl.appendChild(li);
   }
   overlayBtn.textContent = `Superposer tout (${rows.length})`;
@@ -142,22 +168,10 @@ function renderList() {
 async function loadTrace(id) {
   let pts = lineCache.get(id);
   if (!pts) {
-    const res = await fetch(`${BASE_URL}/parquet/${id}.parquet`);
-    if (!res.ok) throw new Error(`HTTP ${res.status} sur le tracé ${id}`);
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const traceName = `trace_${id}.parquet`;
-    await db.registerFileBuffer(traceName, buf);
-
-    const conn = await db.connect();
-    const table = await conn.query(
-      `SELECT latitude, longitude FROM read_parquet('${traceName}')`
-    );
-    pts = table.toArray()
-      .map((r) => r.toJSON())
-      .filter((o) => Number.isFinite(o.latitude) && Number.isFinite(o.longitude))
-      .map((o) => [o.latitude, o.longitude]);
-    await db.dropFile(traceName);
-    await conn.close();
+    const raw = await fetchGzJson(`${TRACES_URL}/${id}.json.gz`);
+    pts = raw
+      .map((p) => [p.lat, p.long])
+      .filter(([lat, lon]) => Number.isFinite(lat) && Number.isFinite(lon));
     lineCache.set(id, pts);
   }
   return pts;
@@ -176,12 +190,7 @@ async function addLine(row, { fit = false } = {}) {
   line.on('mouseout', () => line.setStyle({ weight: 3, opacity: 0.7 }));
   activeLines.set(row.id, { line, color, row });
 
-  const li = listEl.querySelector(`li[data-id="${row.id}"]`);
-  if (li) {
-    li.classList.add('active');
-    li.style.borderLeftColor = color;
-  }
-
+  setItemActive(row.id, color);
   if (fit) map.fitBounds(line.getBounds());
   updateLegend();
 }
@@ -191,11 +200,7 @@ function removeLine(id) {
   if (!entry) return;
   map.removeLayer(entry.line);
   activeLines.delete(id);
-  const li = listEl.querySelector(`li[data-id="${id}"]`);
-  if (li) {
-    li.classList.remove('active');
-    li.style.borderLeftColor = '';
-  }
+  setItemActive(id, null);
   updateLegend();
 }
 
@@ -205,13 +210,40 @@ function clearAll() {
 
 async function onItemClicked(row) {
   if (busy) return;
-  if (activeLines.has(row.id)) {
-    removeLine(row.id);
+  try {
+    if (activeLines.has(row.id)) {
+      removeLine(row.id);
+    } else {
+      await addLine(row, { fit: activeLines.size === 0 });
+    }
     setStatus(`${activeLines.size} tracés affichés`);
-  } else {
-    await addLine(row, { fit: activeLines.size === 0 });
-    setStatus(`${activeLines.size} tracés affichés`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Erreur : ${err.message}`);
   }
+}
+
+async function runWithConcurrency(items, limit, fn) {
+  let next = 0;
+  let failure = null;
+
+  async function worker() {
+    while (!failure && next < items.length) {
+      const item = items[next++];
+      try {
+        await fn(item);
+      } catch (err) {
+        failure = err;
+      }
+    }
+  }
+
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    () => worker()
+  );
+  await Promise.all(workers);
+  if (failure) throw failure;
 }
 
 async function overlayRange() {
@@ -222,11 +254,12 @@ async function overlayRange() {
   overlayBtn.disabled = true;
   clearAll();
   try {
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      setStatus(`Chargement ${i + 1}/${rows.length} : ${row.nom}…`);
+    let done = 0;
+    await runWithConcurrency(rows, FETCH_CONCURRENCY, async (row) => {
       await addLine(row);
-    }
+      done++;
+      setStatus(`Chargement ${done}/${rows.length} : ${row.nom}…`);
+    });
     let bounds = null;
     for (const { line } of activeLines.values()) {
       bounds = bounds ? bounds.extend(line.getBounds()) : line.getBounds();
@@ -242,42 +275,28 @@ async function overlayRange() {
   }
 }
 
-async function initDuckDB() {
-  const duckdb = await import('https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.32.0/dist/duckdb-browser.mjs');
-  const bundles = duckdb.getJsDelivrBundles();
-  const bundle = await duckdb.selectBundle(bundles);
-  const workerUrl = URL.createObjectURL(
-    new Blob([`importScripts("${bundle.mainWorker}");`], { type: 'text/javascript' })
-  );
-  const worker = new Worker(workerUrl);
-  const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
-  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-  URL.revokeObjectURL(workerUrl);
-  return db;
-}
-
-async function loadMetadata(db) {
+async function loadMetadata() {
   setStatus('Téléchargement des métadonnées…');
-  const res = await fetch(METADATA_URL);
-  if (!res.ok) throw new Error(`HTTP ${res.status} sur ${METADATA_URL}`);
-  const buf = new Uint8Array(await res.arrayBuffer());
-  await db.registerFileBuffer('metadonnees.parquet', buf);
-
-  setStatus('Lecture des métadonnées…');
-  const conn = await db.connect();
-  const table = await conn.query(
-    "SELECT id, nom, type, strftime(date AT TIME ZONE 'Europe/Paris', '%d/%m/%Y %H:%M') AS date, strftime(date AT TIME ZONE 'Europe/Paris', '%Y-%m-%d %H:%M') AS date_raw, distance_m, duree FROM read_parquet('metadonnees.parquet') ORDER BY date_raw ASC"
-  );
-  const rows = table.toArray().map((r) => r.toJSON());
-  await conn.close();
-  return rows;
+  const raw = await fetchGzJson(METADATA_URL);
+  return raw
+    .map((r) => {
+      const [day, time] = r.date.split('T');
+      const [y, m, d] = day.split('-');
+      return {
+        id: String(r.id),
+        nom: r.nom,
+        type: r.type,
+        distance_m: r.distance_m,
+        duree_s: r.duree_s,
+        day,
+        date: `${d}/${m}/${y} ${time.slice(0, 5)}`,
+        ts: Date.parse(r.date)
+      };
+    })
+    .sort((a, b) => a.ts - b.ts);
 }
 
 async function main() {
-  if (!SHOW_ROUTES) {
-    document.getElementById('panel').style.display = 'none';
-    return;
-  }
   legendBarEl.style.background = `linear-gradient(to right, ${GRADIENT.join(',')})`;
   fromEl.addEventListener('change', () => renderList());
   toEl.addEventListener('change', () => renderList());
@@ -288,9 +307,7 @@ async function main() {
     setStatus('Aucun tracé affiché');
   });
   try {
-    db = await initDuckDB();
-    allRows = await loadMetadata(db);
-    for (const r of allRows) r.day = r.date_raw.slice(0, 10);
+    allRows = await loadMetadata();
     if (allRows.length) {
       fromEl.value = allRows[0].day;
       toEl.value = allRows[allRows.length - 1].day;

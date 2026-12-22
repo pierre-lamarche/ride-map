@@ -19,21 +19,15 @@ Le tout sans aucun backend : tout tourne dans le navigateur.
 ## Architecture et choix techniques
 
 ### Statique, zéro build
-Le projet est constitué uniquement de fichiers servis tels quels (`index.html`, `main.js`). Pas de framework, pas d'étape de compilation : la déployer sur GitHub Pages revient à pousser les fichiers.
+Le projet est constitué uniquement de fichiers servis tels quels (`index.html`, `main.js`). Pas de framework, pas d'étape de compilation : le déployer sur GitHub Pages revient à pousser les fichiers.
 
 ### Données
-Les activités sont stockées en **Parquet** sur un bucket S3 (MinIO) :
+Les activités sont stockées en **JSON compressé (gzip)** sur un bucket S3 (MinIO) :
 
-- `metadonnees.parquet` : une ligne par activité (id, nom, type, date, distance, durée).
-- `parquet/<id>.parquet` : le tracé GPS (latitude/longitude) de chaque activité, téléchargé à la demande (lazy loading) puis mis en cache en mémoire.
+- `metadata.json.gz` : une ligne par activité (id, nom, type, date, distance, durée).
+- `traces/<id>.json.gz` : le tracé GPS de chaque activité, sous la forme d'une liste d'objets `{"lat": ..., "long": ...}` (coordonnées arrondies à 6 décimales), téléchargé à la demande (lazy loading) puis mis en cache en mémoire.
 
-### DuckDB-WASM
-Les fichiers Parquet sont lus **dans le navigateur** grâce à [DuckDB-WASM](https://duckdb.org/docs/guides/wasm/overview) :
-
-- le metadata file est chargé au démarrage pour construire la liste ;
-- chaque tracé est parsé à la volée (via `read_parquet`) au moment où il est affiché, ce qui évite de télécharger l'intégralité des tracés d'emblée.
-
-L'interrogation se fait en SQL, ce qui facilite les évolutions (agrégations, filtres, jointures) sans toucher au reste du code.
+Les fichiers `.gz` sont servis sans en-tête `Content-Encoding` : le navigateur les décompresse avec `DecompressionStream('gzip')` puis les parse avec `JSON.parse`. Aucune bibliothèque d'analyse de données n'est nécessaire.
 
 ### Leaflet
 La carte est dessinée avec [Leaflet](https://leafletjs.com/) :
@@ -45,6 +39,6 @@ La carte est dessinée avec [Leaflet](https://leafletjs.com/) :
 Le gradient (bleu → cyan → vert → jaune → orange/rouge) est interpolé en RGB selon la position de la date de l'activité dans la plage filtrée. Le calcul est fait côté client sur les dates ISO (extraites des métadonnées).
 
 ### Performance
-- Chargement **séquentiel** des tracés avec mise à jour du statut (`i/N`) ;
+- Chargement des tracés avec une concurrence limitée (6 requêtes simultanées) et mise à jour du statut (`i/N`) ;
 - **cache en mémoire** des tracés déjà chargés (un toggle aller-retour ne re-télécharge pas) ;
-- la vue d'ensemble cible 20–100+ tracés ; au-delà, on pourrait décimer les points les plus denses.
+- l'ensemble des tracés représente environ 5 Mo compressés, ce qui reste léger même pour une superposition complète ; au-delà, on pourrait décimer les points les plus denses.
